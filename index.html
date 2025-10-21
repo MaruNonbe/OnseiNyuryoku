@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>音声→Google Sheets（Web）</title>
+<style>
+  :root { --bg:#f7f8fb; --card:#fff; --bd:#dfe3ea; }
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,"Noto Sans JP",sans-serif;margin:0;background:var(--bg);}
+  .wrap{max-width:820px;margin:32px auto;padding:0 16px;}
+  .card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:16px 18px;box-shadow:0 2px 12px rgba(0,0,0,.04)}
+  h1{margin:0 0 12px;font-size:22px}
+  .row{margin:10px 0}
+  .pill{display:inline-block;padding:4px 10px;border-radius:999px;border:1px solid var(--bd);background:#eef; margin-right:8px}
+  button{padding:10px 16px;border-radius:10px;border:1px solid var(--bd);background:#fff;cursor:pointer}
+  button:disabled{opacity:.55;cursor:not-allowed}
+  #log{white-space:pre-wrap;background:#fafbff;border:1px dashed var(--bd);border-radius:10px;padding:12px;min-height:100px}
+  label{user-select:none}
+  small{color:#5b6472}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>音声→Google Sheets（Web）</h1>
+    <div class="row">
+      <span class="pill" id="status">idle</span>
+      <span class="pill" id="engine">-</span>
+    </div>
+    <div class="row">
+      <button id="startBtn">🎙 録音開始</button>
+      <button id="stopBtn" disabled>■ 停止</button>
+      <label style="margin-left:12px">
+        <input type="checkbox" id="wordMode" checked> 単語を逐次送信（文確定も送信）
+      </label>
+    </div>
+    <div class="row"><b>ライブ文字起こし</b>（辞書で簡易補正後の表示）</div>
+    <div id="log"></div>
+    <div class="row"><small>※ iPhone/Safari はボタン操作からのみ開始できます。HTTPS 必須。</small></div>
+  </div>
+</div>
+
+<script>
+/*** ←必ず差し替え ***/
+const ENDPOINT = https://script.google.com/macros/s/AKfycbzGs29oM4-wQNO0901OmiDXv2rqrfVQ09z7fQJzgHhDOMk-du6sx-Qr1VT0xy-9TxP9/exec;   // 例: https://script.google.com/macros/s/XXXXXXXX/exec
+const TOKEN    = "YOUR_SECRET_TOKEN";
+/********************************/
+
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+const statusEl = document.getElementById('status');
+const engineEl = document.getElementById('engine');
+const logEl = document.getElementById('log');
+const startBtn = document.getElementById('startBtn');
+const stopBtn  = document.getElementById('stopBtn');
+const wordMode = document.getElementById('wordMode');
+
+if(!SpeechRec){
+  statusEl.textContent = 'unsupported';
+  engineEl.textContent = 'Web Speech API なし（Chrome/Safari推奨）';
+  startBtn.disabled = true;
+  alert('このブラウザは音声認識に対応していません。Chrome (Android) か Safari (iOS) をご利用ください。');
+} else {
+  engineEl.textContent = (window.webkitSpeechRecognition ? 'webkitSpeechRecognition' : 'SpeechRecognition');
+}
+
+const rec = SpeechRec ? new SpeechRec() : null;
+let lastTranscript = '';
+let segment = 0;
+let debounceTimer = null;
+let listening = false;
+
+// 軽い辞書（必要に応じて増やしてください）
+const dictionary = [
+  ['ながいし','長井市'],
+  ['ふらわーながいせん','フラワー長井線'],
+];
+function contextualCorrect(s){
+  let out = s;
+  for(const [k,v] of dictionary){ out = out.replaceAll(k, v); }
+  return out;
+}
+
+function appendLog(s){ logEl.textContent = s; }
+
+function deviceId(){
+  // 端末識別用に簡易UA（必要なら指紋ではなくユーザ入力IDに）
+  return navigator.userAgent;
+}
+
+async function postRow(payload){
+  // フォームPOST（プリフライト無し、CORSヘッダ不要）
+  const form = new URLSearchParams({
+    token:      TOKEN,
+    timestamp:  new Date().toISOString(),
+    deviceId:   deviceId(),
+    mode:       payload.mode,           // 'word' | 'sentence'
+    text:       payload.text,
+    confidence: payload.confidence ?? '',
+    channel:    'web-speech',
+    segmentId:  String(payload.segmentId ?? '')
+  });
+  try {
+    await fetch(ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      body: form.toString()
+    });
+  } catch(e){
+    console.warn('POST失敗', e);
+  }
+}
+
+function debouncedPost(payload, delay=350){
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(()=>postRow(payload), delay);
+}
+
+if(rec){
+  rec.lang = 'ja-JP';
+  rec.continuous = true;
+  rec.interimResults = true;
+
+  rec.onstart = () => { listening = true; statusEl.textContent = 'listening'; };
+  rec.onerror = (e) => { statusEl.textContent = 'error:' + e.error; console.warn(e); };
+  rec.onend = () => {
+    listening = false;
+    statusEl.textContent = 'ended';
+    startBtn.disabled=false; stopBtn.disabled=true;
+
+    // 自動再開（Safari対策）：ユーザーが停止していなければ再開
+    if(autoRestart && !userStopped){
+      setTimeout(()=>startBtn.click(), 400);
+    }
+  };
+
+  rec.onresult = async (event) => {
+    const res = event.results[event.results.length - 1];
+    const text = (res && res[0] && res[0].transcript ? res[0].transcript : '').trim();
+    const conf = (res && res[0] && 'confidence' in res[0]) ? res[0].confidence : '';
+
+    const shown = contextualCorrect(text);
+    appendLog(shown);
+
+    // 単語モード：差分末尾をデバウンス送信
+    if(wordMode.checked && text){
+      const curr = text.split(/\s+/);
+      const prev = lastTranscript.split(/\s+/);
+      const tail = curr.slice(prev.length).join(' ').trim();
+      if(tail){
+        debouncedPost({ mode:'word', text: tail, confidence: conf, segmentId: segment }, 350);
+      }
+    }
+
+    // 文末 or 最終確定
+    if(res.isFinal || /[。！？]\s*$/.test(text)){
+      segment += 1;
+      const corrected = contextualCorrect(text);
+      await postRow({ mode:'sentence', text: corrected, confidence: conf, segmentId: segment });
+      lastTranscript = '';
+    } else {
+      lastTranscript = text;
+    }
+  };
+}
+
+let autoRestart = true; // Safariで長時間回すための簡易再開
+let userStopped = false;
+
+startBtn.onclick = () => {
+  if(!rec) return;
+  try{
+    userStopped = false;
+    autoRestart = true;
+    rec.start(); // iOSはユーザー操作からでないと開始不可
+    startBtn.disabled = true; stopBtn.disabled = false;
+  }catch(e){ console.warn(e); }
+};
+stopBtn.onclick = () => {
+  if(!rec) return;
+  userStopped = true;
+  autoRestart = false;
+  rec.stop();
+  startBtn.disabled = false; stopBtn.disabled = true;
+};
+</script>
+</body>
+</html>
