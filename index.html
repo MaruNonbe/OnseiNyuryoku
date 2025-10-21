@@ -1,187 +1,139 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="ja">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>音声→Google Sheets（Web）</title>
-<style>
-  :root { --bg:#f7f8fb; --card:#fff; --bd:#dfe3ea; }
-  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,"Noto Sans JP",sans-serif;margin:0;background:var(--bg);}
-  .wrap{max-width:820px;margin:32px auto;padding:0 16px;}
-  .card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:16px 18px;box-shadow:0 2px 12px rgba(0,0,0,.04)}
-  h1{margin:0 0 12px;font-size:22px}
-  .row{margin:10px 0}
-  .pill{display:inline-block;padding:4px 10px;border-radius:999px;border:1px solid var(--bd);background:#eef; margin-right:8px}
-  button{padding:10px 16px;border-radius:10px;border:1px solid var(--bd);background:#fff;cursor:pointer}
-  button:disabled{opacity:.55;cursor:not-allowed}
-  #log{white-space:pre-wrap;background:#fafbff;border:1px dashed var(--bd);border-radius:10px;padding:12px;min-height:100px}
-  label{user-select:none}
-  small{color:#5b6472}
-</style>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Web Speech to Google Sheets</title>
+    <style>
+        /* 見た目を整える簡単なCSS */
+        body { font-family: sans-serif; padding: 20px; }
+        #startButton { font-size: 1.2rem; padding: 10px; }
+        #status { font-weight: bold; }
+        #interim, #final { min-height: 1.5em; border: 1px solid #ccc; padding: 5px; }
+        #interim { color: #888; }
+        #final { background: #f4f4f4; }
+    </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="card">
-    <h1>音声→Google Sheets（Web）</h1>
-    <div class="row">
-      <span class="pill" id="status">idle</span>
-      <span class="pill" id="engine">-</span>
-    </div>
-    <div class="row">
-      <button id="startBtn">🎙 録音開始</button>
-      <button id="stopBtn" disabled>■ 停止</button>
-      <label style="margin-left:12px">
-        <input type="checkbox" id="wordMode" checked> 単語を逐次送信（文確定も送信）
-      </label>
-    </div>
-    <div class="row"><b>ライブ文字起こし</b>（辞書で簡易補正後の表示）</div>
-    <div id="log"></div>
-    <div class="row"><small>※ iPhone/Safari はボタン操作からのみ開始できます。HTTPS 必須。</small></div>
-  </div>
-</div>
 
-<script>
-/*** ←必ず差し替え ***/
-const ENDPOINT = https://script.google.com/macros/s/AKfycbzGs29oM4-wQNO0901OmiDXv2rqrfVQ09z7fQJzgHhDOMk-du6sx-Qr1VT0xy-9TxP9/exec";   // 例: https://script.google.com/macros/s/XXXXXXXX/exec
-const TOKEN    = "Miyabara0358";
-/********************************/
+    <h1>音声認識 → Google Sheets</h1>
+    <p>（WebARのカメラビューの裏で動くロジックのデモです）</p>
 
-const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-const statusEl = document.getElementById('status');
-const engineEl = document.getElementById('engine');
-const logEl = document.getElementById('log');
-const startBtn = document.getElementById('startBtn');
-const stopBtn  = document.getElementById('stopBtn');
-const wordMode = document.getElementById('wordMode');
+    <button id="startButton">音声認識を開始</button>
+    
+    <p id="status">ステータス: 待機中</p>
 
-if(!SpeechRec){
-  statusEl.textContent = 'unsupported';
-  engineEl.textContent = 'Web Speech API なし（Chrome/Safari推奨）';
-  startBtn.disabled = true;
-  alert('このブラウザは音声認識に対応していません。Chrome (Android) か Safari (iOS) をご利用ください。');
-} else {
-  engineEl.textContent = (window.webkitSpeechRecognition ? 'webkitSpeechRecognition' : 'SpeechRecognition');
-}
+    <h3>認識中のテキスト (リアルタイム)</h3>
+    <div id="interim"></div>
 
-const rec = SpeechRec ? new SpeechRec() : null;
-let lastTranscript = '';
-let segment = 0;
-let debounceTimer = null;
-let listening = false;
+    <h3>確定したテキスト (これがSheetsに送られます)</h3>
+    <div id="final"></div>
 
-// 軽い辞書（必要に応じて増やしてください）
-const dictionary = [
-  ['ながいし','長井市'],
-  ['ふらわーながいせん','フラワー長井線'],
-];
-function contextualCorrect(s){
-  let out = s;
-  for(const [k,v] of dictionary){ out = out.replaceAll(k, v); }
-  return out;
-}
 
-function appendLog(s){ logEl.textContent = s; }
+    <script>
+        // ---------------------------------------------
+        // 1. ここにGASのウェブアプリURLを貼り付け
+        // ---------------------------------------------
+        const GAS_WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbxf5cS56C14WwNF17-GGKb4w6jatie32C7SulCpzoOhr8lHAAQoXGiUWhHRYhhz7bbr/exec';
 
-function deviceId(){
-  // 端末識別用に簡易UA（必要なら指紋ではなくユーザ入力IDに）
-  return navigator.userAgent;
-}
 
-async function postRow(payload){
-  // フォームPOST（プリフライト無し、CORSヘッダ不要）
-  const form = new URLSearchParams({
-    token:      TOKEN,
-    timestamp:  new Date().toISOString(),
-    deviceId:   deviceId(),
-    mode:       payload.mode,           // 'word' | 'sentence'
-    text:       payload.text,
-    confidence: payload.confidence ?? '',
-    channel:    'web-speech',
-    segmentId:  String(payload.segmentId ?? '')
-  });
-  try {
-    await fetch(ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-      body: form.toString()
-    });
-  } catch(e){
-    console.warn('POST失敗', e);
-  }
-}
+        // 2. HTML要素の取得
+        const startButton = document.getElementById('startButton');
+        const statusEl = document.getElementById('status');
+        const interimEl = document.getElementById('interim');
+        const finalEl = document.getElementById('final');
 
-function debouncedPost(payload, delay=350){
-  clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(()=>postRow(payload), delay);
-}
+        // 3. Web Speech API の準備
+        // (Chrome系では 'webkitSpeechRecognition')
+        const SpeechRecognition = window.webkitSpeechRecognition || window.SpeechRecognition;
+        
+        if (!SpeechRecognition) {
+            alert('お使いのブラウザは Web Speech API に対応していません。');
+        }
 
-if(rec){
-  rec.lang = 'ja-JP';
-  rec.continuous = true;
-  rec.interimResults = true;
+        const recognition = new SpeechRecognition();
+        recognition.lang = 'ja-JP';       // 言語を日本語に設定
+        recognition.interimResults = true; // 認識の途中結果を有効に
+        recognition.continuous = true;    // 継続的に認識を行う
 
-  rec.onstart = () => { listening = true; statusEl.textContent = 'listening'; };
-  rec.onerror = (e) => { statusEl.textContent = 'error:' + e.error; console.warn(e); };
-  rec.onend = () => {
-    listening = false;
-    statusEl.textContent = 'ended';
-    startBtn.disabled=false; stopBtn.disabled=true;
+        let isRecording = false;
+        let finalTranscript = ''; // 確定したテキスト
 
-    // 自動再開（Safari対策）：ユーザーが停止していなければ再開
-    if(autoRestart && !userStopped){
-      setTimeout(()=>startBtn.click(), 400);
-    }
-  };
+        // 4. イベントハンドラの設定
+        recognition.onstart = () => {
+            statusEl.textContent = 'ステータス: 認識中...';
+        };
 
-  rec.onresult = async (event) => {
-    const res = event.results[event.results.length - 1];
-    const text = (res && res[0] && res[0].transcript ? res[0].transcript : '').trim();
-    const conf = (res && res[0] && 'confidence' in res[0]) ? res[0].confidence : '';
+        recognition.onend = () => {
+            statusEl.textContent = 'ステータス: 停止しました';
+            startButton.textContent = '音声認識を開始';
+            isRecording = false;
+        };
 
-    const shown = contextualCorrect(text);
-    appendLog(shown);
+        recognition.onerror = (event) => {
+            statusEl.textContent = 'ステータス: エラー ' + event.error;
+        };
 
-    // 単語モード：差分末尾をデバウンス送信
-    if(wordMode.checked && text){
-      const curr = text.split(/\s+/);
-      const prev = lastTranscript.split(/\s+/);
-      const tail = curr.slice(prev.length).join(' ').trim();
-      if(tail){
-        debouncedPost({ mode:'word', text: tail, confidence: conf, segmentId: segment }, 350);
-      }
-    }
+        // 5. 音声認識の結果が得られたときの処理 (これがメイン)
+        recognition.onresult = (event) => {
+            let interimTranscript = ''; // 認識中のテキスト
+            
+            for (let i = event.resultIndex; i < event.results.length; ++i) {
+                if (event.results[i].isFinal) {
+                    // 確定した結果
+                    const confirmedText = event.results[i][0].transcript;
+                    finalTranscript += confirmedText;
+                    finalEl.textContent = finalTranscript;
 
-    // 文末 or 最終確定
-    if(res.isFinal || /[。！？]\s*$/.test(text)){
-      segment += 1;
-      const corrected = contextualCorrect(text);
-      await postRow({ mode:'sentence', text: corrected, confidence: conf, segmentId: segment });
-      lastTranscript = '';
-    } else {
-      lastTranscript = text;
-    }
-  };
-}
+                    // 確定したテキストをGoogle Sheetsに送信
+                    sendToGoogleSheets(confirmedText);
+                } else {
+                    // 途中経過
+                    interimTranscript += event.results[i][0].transcript;
+                }
+            }
+            interimEl.textContent = interimTranscript;
+        };
 
-let autoRestart = true; // Safariで長時間回すための簡易再開
-let userStopped = false;
+        // 6. ボタンのクリック処理
+        startButton.onclick = () => {
+            if (isRecording) {
+                recognition.stop();
+            } else {
+                finalTranscript = ''; // 録音開始時に確定テキストをリセット
+                finalEl.textContent = '';
+                recognition.start();
+                startButton.textContent = '音声認識を停止';
+                isRecording = true;
+            }
+        };
 
-startBtn.onclick = () => {
-  if(!rec) return;
-  try{
-    userStopped = false;
-    autoRestart = true;
-    rec.start(); // iOSはユーザー操作からでないと開始不可
-    startBtn.disabled = true; stopBtn.disabled = false;
-  }catch(e){ console.warn(e); }
-};
-stopBtn.onclick = () => {
-  if(!rec) return;
-  userStopped = true;
-  autoRestart = false;
-  rec.stop();
-  startBtn.disabled = false; stopBtn.disabled = true;
-};
-</script>
+        // 7. Google Sheets (GAS) にデータを送信する関数
+        async function sendToGoogleSheets(text) {
+            statusEl.textContent = `ステータス: 送信中... "${text}"`;
+            
+            try {
+                const response = await fetch(GAS_WEB_APP_URL, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'text/plain', // GASはtext/plainが受け取りやすい
+                    },
+                    body: JSON.stringify({ text: text }) // GAS側で解析するJSON形式
+                });
+                
+                const result = await response.json();
+
+                if (result.result === 'success') {
+                    statusEl.textContent = `ステータス: 送信成功 "${result.received}"`;
+                } else {
+                    statusEl.textContent = `ステータス: 送信エラー ${result.message}`;
+                }
+            } catch (error) {
+                console.error('Fetch error:', error);
+                statusEl.textContent = 'ステータス: 送信に失敗しました。';
+            }
+        }
+    </script>
+
 </body>
 </html>
